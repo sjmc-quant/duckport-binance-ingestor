@@ -1,4 +1,4 @@
-"""Asset class of each perpetual kline row: ``contract_type`` and ``underlying_type``.
+"""Asset class of each kline row: ``contract_type`` and ``underlying_type``.
 
 The USD-M kline tables (``usdt_perp``, ``others_perp``) carry Binance's two
 classification fields on every row, so a query can filter crypto / TradFi / equity ...
@@ -19,6 +19,14 @@ Where a row's values come from:
 Rows written live get the values of that moment. A later change (a pre-market
 contract becoming a standard one) therefore shows in the rows written after it;
 for loadhist to reproduce the earlier period, add it to ``KNOWN_PHASES``.
+
+Spot (``usdt_spot``) rows carry ``underlying_type`` only: ``BSTOCK`` for Binance's
+tokenized securities (bStocks: AAPLBUSDT, QQQBUSDT, ...), ``COIN`` for everything else.
+The spot exchangeInfo has no field for it. A pair is a bStock when it is in trade group
+``BSTOCK_TRADE_GROUP`` of exchangeInfo's ``permissionSets``, or carries the tag
+``BSTOCK_TAG`` in the product list of binance.com (``BinanceFetcher.get_exchange_info``
+merges the two). Both are observed, not documented: on 2026-11-27 they named the same
+118 pairs. bStocks started on ``BSTOCK_LAUNCH``; rows before it are ``COIN``.
 """
 
 from datetime import datetime, timedelta
@@ -27,15 +35,16 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pyarrow as pa
 
-from binance_ingestor.markets import MARKETS, VENUE_UM
+from binance_ingestor.markets import MARKETS, VENUE_SPOT, VENUE_UM
 
 CONTRACT_TYPE_COL = "contract_type"
 UNDERLYING_TYPE_COL = "underlying_type"
 DEFAULT_CLASS = ("PERPETUAL", "COIN")
-ASSET_COL_DEFS = [
-    f"{CONTRACT_TYPE_COL} VARCHAR DEFAULT '{DEFAULT_CLASS[0]}'",
-    f"{UNDERLYING_TYPE_COL} VARCHAR DEFAULT '{DEFAULT_CLASS[1]}'",
-]
+
+BSTOCK = "BSTOCK"
+BSTOCK_TRADE_GROUP = "TRD_GRP_261"
+BSTOCK_TAG = "bStocks"
+BSTOCK_LAUNCH = datetime(2026, 6, 11)       # first bStock pairs opened 2026-06-11 17:00 UTC
 
 # The first candle of a listing can open a minute before onboardDate.
 ONBOARD_TOLERANCE = timedelta(hours=1)
@@ -46,8 +55,28 @@ _MAX = datetime(2200, 1, 1)      # inside datetime64[ns]
 Segment = Tuple[datetime, datetime, str, Optional[str]]     # [lo, hi), contract_type, underlying_type
 
 
+def asset_columns(market: str) -> Tuple[str, ...]:
+    """The asset columns of ``market``'s kline table."""
+    venue = MARKETS[market].venue if market in MARKETS else None
+    if venue == VENUE_UM:
+        return (CONTRACT_TYPE_COL, UNDERLYING_TYPE_COL)
+    if venue == VENUE_SPOT:
+        return (UNDERLYING_TYPE_COL,)
+    return ()
+
+
+def asset_col_defaults(market: str) -> Dict[str, str]:
+    """Column -> the value of a crypto row, which is also the column default."""
+    defaults = dict(zip((CONTRACT_TYPE_COL, UNDERLYING_TYPE_COL), DEFAULT_CLASS))
+    return {col: defaults[col] for col in asset_columns(market)}
+
+
+def asset_col_defs(market: str) -> List[str]:
+    return [f"{col} VARCHAR DEFAULT '{value}'" for col, value in asset_col_defaults(market).items()]
+
+
 def has_asset_columns(market: str) -> bool:
-    return market in MARKETS and MARKETS[market].venue == VENUE_UM
+    return bool(asset_columns(market))
 
 
 def _t(text: Optional[str]) -> Optional[datetime]:
@@ -122,7 +151,12 @@ class AssetClassifier:
 
     def __init__(self, market: str, exginfo: Optional[dict] = None):
         self.market = market
-        self._current: Dict[str, Tuple[str, Optional[str], Optional[datetime]]] = {}
+        self._columns = asset_columns(market)
+        self._spot = self._columns == (UNDERLYING_TYPE_COL,)
+        # what a crypto row has; spot has no contract_type
+        self._default = (None, DEFAULT_CLASS[1]) if self._spot else DEFAULT_CLASS
+        # symbol -> (contract_type, underlying_type, the values hold from)
+        self._current: Dict[str, Tuple[Optional[str], Optional[str], datetime]] = {}
         self._cache: Dict[str, List[Segment]] = {}
         if exginfo:
             self.update(exginfo)
@@ -134,6 +168,9 @@ class AssetClassifier:
         minutes are still written after it is gone.
         """
         for symbol, info in exginfo.items():
+            if self._spot:
+                self._current[symbol] = (None, info.get("underlying_type") or DEFAULT_CLASS[1], BSTOCK_LAUNCH)
+                continue
             contract_type = info.get("contract_type")
             if not contract_type:
                 continue
@@ -144,23 +181,22 @@ class AssetClassifier:
             if onboard is not None:
                 onboard = onboard.to_pydatetime() if hasattr(onboard, "to_pydatetime") else onboard
                 onboard = onboard.replace(tzinfo=None)
-            self._current[symbol] = (contract_type, underlying, onboard)
+            self._current[symbol] = (contract_type, underlying, onboard - ONBOARD_TOLERANCE if onboard else _MIN)
         self._cache.clear()
 
     def segments(self, symbol: str) -> List[Segment]:
-        """The periods in which ``symbol`` is not ``DEFAULT_CLASS``, in time order."""
+        """The periods in which ``symbol`` is not crypto, in time order."""
         cached = self._cache.get(symbol)
         if cached is not None:
             return cached
         segments: List[Segment] = []
         current = self._current.get(symbol)
         if current is not None:
-            contract_type, underlying, onboard = current
-            lo = onboard - ONBOARD_TOLERANCE if onboard else _MIN
+            contract_type, underlying, lo = current
             segments.append((lo, _MAX, contract_type, underlying))
         for start, end, contract_type, underlying in KNOWN_PHASES.get(self.market, {}).get(symbol, ()):
             segments = _overlay(segments, (start - ONBOARD_TOLERANCE, end, contract_type, underlying))
-        segments = [s for s in segments if (s[2], s[3]) != DEFAULT_CLASS]
+        segments = [s for s in segments if (s[2], s[3]) != self._default]
         self._cache[symbol] = segments
         return segments
 
@@ -170,7 +206,7 @@ class AssetClassifier:
         return [(symbol, *segment) for symbol in sorted(symbols) for segment in self.segments(symbol)]
 
     def stamp(self, table: pa.Table) -> pa.Table:
-        """``table`` (needs ``symbol`` and a naive-UTC ``open_time``) with the two columns set."""
+        """``table`` (needs ``symbol`` and a naive-UTC ``open_time``) with the market's asset columns set."""
         n = table.num_rows
         contract = np.full(n, DEFAULT_CLASS[0], dtype=object)
         underlying = np.full(n, DEFAULT_CLASS[1], dtype=object)
@@ -189,6 +225,8 @@ class AssetClassifier:
                     contract[hit] = contract_type
                     underlying[hit] = underlying_type
         for name, values in ((CONTRACT_TYPE_COL, contract), (UNDERLYING_TYPE_COL, underlying)):
+            if name not in self._columns:
+                continue
             column = pa.array(values, type=pa.string())
             index = table.schema.get_field_index(name)
             table = table.append_column(name, column) if index < 0 else table.set_column(index, name, column)

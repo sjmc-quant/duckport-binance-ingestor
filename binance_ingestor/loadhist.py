@@ -95,8 +95,8 @@ def init_remote_schema(client: DuckportClient):
 
 
 def prepare_asset_columns(client: DuckportClient, markets: list) -> None:
-    """Perpetual rows carry contract_type / underlying_type (``asset_class``): load each
-    market's exchangeInfo for the classifier, and fill the rows older than the columns."""
+    """Kline rows carry their asset class (``asset_class``): load each market's
+    exchangeInfo for the classifier, and fill the rows older than the columns."""
     markets = [m for m in markets if has_asset_columns(m)]
     if not markets:
         return

@@ -8,6 +8,7 @@ import pandas as pd
 
 from binance_ingestor.api.binance_market_restful import create_binance_market_api
 from binance_ingestor.api.exceptions import BinanceAPIException
+from binance_ingestor.asset_class import BSTOCK, BSTOCK_TAG, BSTOCK_TRADE_GROUP, DEFAULT_CLASS
 from binance_ingestor.markets import VENUE_CM, VENUE_SPOT, VENUE_UM, venue_of
 from binance_ingestor.utils import async_retry_getter
 from binance_ingestor.utils.log_kit import logger, divider
@@ -88,9 +89,16 @@ def _parse_spot_syminfo(info, market='usdt_spot'):
         'min_notional_value': Decimal(min_notional),
         'pre_market': _check_from_permission_sets(permission_sets, 'PRE_MARKET'),
         'contract_type': None,
-        'underlying_type': None,
+        # the exchangeInfo half of the bStock rule, see asset_class
+        'underlying_type': (BSTOCK if _check_from_permission_sets(permission_sets, BSTOCK_TRADE_GROUP)
+                            else DEFAULT_CLASS[1]),
         'margin_asset': None,
     }
+
+
+# The product list is 0.6 MB and its tags change only when a pair is listed.
+PRODUCT_TAGS_TTL_SEC = 3600
+_bstock_tagged = {'at': 0.0, 'symbols': frozenset()}
 
 class BinanceFetcher:
 
@@ -121,7 +129,37 @@ class BinanceFetcher:
         results = dict()
         for info in exg_info['symbols']:
             results[info['symbol']] = self.syminfo_parse_func(info)
+        if venue_of(self.trade_type) == VENUE_SPOT:
+            for symbol in await self._bstock_tagged_symbols(results):
+                if symbol in results:
+                    results[symbol]['underlying_type'] = BSTOCK
         return results
+
+    async def _bstock_tagged_symbols(self, exginfo: dict) -> frozenset:
+        """Pairs tagged ``bStocks`` in binance.com's product list, refreshed once an hour.
+
+        The other half of the bStock rule. The endpoint is undocumented, so a failed
+        request keeps the last answer and the trade group alone decides meanwhile.
+        """
+        cache = _bstock_tagged
+        if time.time() - cache['at'] < PRODUCT_TAGS_TTL_SEC:
+            return cache['symbols']
+        cache['at'] = time.time()
+        try:
+            products = await self.market_api.aioreq_products()
+            tagged = frozenset(p['s'] for p in products if BSTOCK_TAG in (p.get('tags') or ()))
+        except Exception as e:
+            logger.warning(f'bStock 标签获取失败，沿用上次结果（{len(cache["symbols"])} 个）: {e!r}')
+            return cache['symbols']
+        cache['symbols'] = tagged
+        grouped = {s for s, info in exginfo.items()
+                   if info['underlying_type'] == BSTOCK and info['status'] == 'TRADING'}
+        if grouped != tagged:
+            logger.warning(
+                f'bStock 两个来源不一致: 仅产品标签 {sorted(tagged - grouped)[:20]}, '
+                f'仅 {BSTOCK_TRADE_GROUP} {sorted(grouped - tagged)[:20]}；两者都按 BSTOCK 处理'
+            )
+        return tagged
 
     async def get_candle(self, symbol, interval, limit=499, end_timestamp=None, **kwargs) -> pd.DataFrame:
         if end_timestamp:

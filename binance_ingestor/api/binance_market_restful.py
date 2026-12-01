@@ -88,6 +88,7 @@ class BinanceMarketCMDapi(BinanceBaseMarketApi):
 class BinanceMarketSpotApi(BinanceBaseMarketApi):
 
     PREFIX = 'https://api.binance.com/api'
+    PRODUCTS_URL = 'https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products'
     WEIGHT_EFFICIENT_ONCE_CANDLES = 2
     MAX_MINUTE_WEIGHT = 6000
 
@@ -105,6 +106,11 @@ class BinanceMarketSpotApi(BinanceBaseMarketApi):
     async def aioreq_exchange_info(self):
         url = f'{self.PREFIX}/v3/exchangeInfo'
         return await self._aio_get(url, None)
+
+    async def aioreq_products(self) -> list:
+        """The product list behind binance.com's markets page: one entry per trading pair,
+        with the ``tags`` Binance files it under. Not part of the documented API."""
+        return (await self._aio_get(self.PRODUCTS_URL, {'includeEtf': 'true'}))['data']
 
 
 def create_binance_market_api(type_, session) -> BinanceBaseMarketApi:
