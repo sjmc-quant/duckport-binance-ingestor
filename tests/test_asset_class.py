@@ -1,8 +1,10 @@
-"""Asset columns of the perpetual kline tables: contract_type / underlying_type per row.
+"""Asset columns of the kline tables: contract_type / underlying_type per row (spot: underlying_type).
 
 Run with ``PYTHONPATH=. pytest tests``.
 """
 from datetime import datetime
+
+import asyncio
 
 import duckdb
 import pandas as pd
@@ -10,7 +12,10 @@ import pyarrow as pa
 import pytest
 
 from binance_ingestor.asset_class import AssetClassifier, has_asset_columns
-from binance_ingestor.component.candle_fetcher import _parse_usdt_futures_syminfo
+from binance_ingestor.component import candle_fetcher
+from binance_ingestor.component.candle_fetcher import (
+    BinanceFetcher, _parse_spot_syminfo, _parse_usdt_futures_syminfo,
+)
 from binance_ingestor.duckport_client import DuckportClient
 
 CRYPTO = ("PERPETUAL", "COIN")
@@ -111,11 +116,114 @@ def test_stamp_many_rows_and_existing_columns():
     assert empty.num_rows == 0 and "underlying_type" in empty.column_names
 
 
-def test_only_um_markets_have_the_columns():
-    assert has_asset_columns("usdt_perp") and has_asset_columns("others_perp")
-    assert not has_asset_columns("usdt_spot")
-    assert len(DuckportClient.kline_col_defs("usdt_spot")) == 12
-    assert len(DuckportClient.kline_col_defs("others_perp")) == 14
+def test_which_markets_have_which_columns():
+    assert has_asset_columns("usdt_perp") and has_asset_columns("others_perp") and has_asset_columns("usdt_spot")
+    assert DuckportClient.kline_col_defs("usdt_spot")[12:] == ["underlying_type VARCHAR DEFAULT 'COIN'"]
+    assert DuckportClient.kline_col_defs("others_perp")[12:] == [
+        "contract_type VARCHAR DEFAULT 'PERPETUAL'", "underlying_type VARCHAR DEFAULT 'COIN'"]
+
+
+# ── spot: bStocks ─────────────────────────────────────────────────────
+
+def spot_raw(symbol, *groups, status="TRADING"):
+    return {"symbol": symbol, "status": status, "baseAsset": symbol[:-4], "quoteAsset": "USDT", "filters": [],
+            "permissionSets": [["SPOT", "MARGIN", *groups]]}
+
+
+class SpotApi:
+    """exchangeInfo and the binance.com product list, as BinanceFetcher asks for them."""
+
+    def __init__(self, symbols, products):
+        self.symbols, self.products, self.product_calls = symbols, products, 0
+
+    async def aioreq_exchange_info(self):
+        return {"symbols": self.symbols}
+
+    async def aioreq_products(self):
+        self.product_calls += 1
+        if isinstance(self.products, Exception):
+            raise self.products
+        return self.products
+
+
+def spot_exchange_info(api):
+    fetcher = BinanceFetcher("usdt_spot", session=None)
+    fetcher.market_api = api
+    return {s: i["underlying_type"] for s, i in asyncio.run(fetcher.get_exchange_info()).items()}
+
+
+@pytest.fixture(autouse=True)
+def no_cached_product_tags(monkeypatch):
+    monkeypatch.setattr(candle_fetcher, "_bstock_tagged", {"at": 0.0, "symbols": frozenset()})
+
+
+def test_spot_parser_reads_the_bstock_trade_group():
+    assert _parse_spot_syminfo(spot_raw("AAPLBUSDT", "TRD_GRP_004", "TRD_GRP_261"))["underlying_type"] == "BSTOCK"
+    assert _parse_spot_syminfo(spot_raw("ARBUSDT", "TRD_GRP_004"))["underlying_type"] == "COIN"
+    assert _parse_spot_syminfo({**spot_raw("OLDUSDT"), "permissionSets": []})["underlying_type"] == "COIN"
+
+
+def test_spot_exchange_info_merges_the_product_tags():
+    """Either source makes a pair a bStock; the product list is asked once an hour."""
+    api = SpotApi(
+        [spot_raw("AAPLBUSDT", "TRD_GRP_261"), spot_raw("NEWBUSDT"), spot_raw("GONEBUSDT", "TRD_GRP_261", status="BREAK"),
+         spot_raw("SHIBUSDT"), spot_raw("BTCUSDT")],
+        [{"s": "AAPLBUSDT", "tags": ["bStocks"]}, {"s": "NEWBUSDT", "tags": ["bStocks"]},
+         {"s": "SHIBUSDT", "tags": ["Meme"]}, {"s": "BTCUSDT", "tags": None}],
+    )
+    expected = {"AAPLBUSDT": "BSTOCK", "NEWBUSDT": "BSTOCK", "GONEBUSDT": "BSTOCK", "SHIBUSDT": "COIN", "BTCUSDT": "COIN"}
+    assert spot_exchange_info(api) == expected
+    assert spot_exchange_info(api) == expected
+    assert api.product_calls == 1
+
+
+def test_spot_exchange_info_without_the_product_list():
+    """The product list is not a documented API: without it the trade group decides."""
+    api = SpotApi([spot_raw("AAPLBUSDT", "TRD_GRP_261"), spot_raw("NEWBUSDT"), spot_raw("BTCUSDT")],
+                  RuntimeError("403"))
+    assert spot_exchange_info(api) == {"AAPLBUSDT": "BSTOCK", "NEWBUSDT": "COIN", "BTCUSDT": "COIN"}
+    # an earlier answer is kept when a later request fails
+    api.products = [{"s": "NEWBUSDT", "tags": ["bStocks"]}]
+    candle_fetcher._bstock_tagged["at"] = 0.0
+    assert spot_exchange_info(api)["NEWBUSDT"] == "BSTOCK"
+    api.products = RuntimeError("403")
+    candle_fetcher._bstock_tagged["at"] = 0.0
+    assert spot_exchange_info(api)["NEWBUSDT"] == "BSTOCK"
+
+
+SPOT_EXGINFO = {"AAPLBUSDT": {"underlying_type": "BSTOCK"}, "BTCUSDT": {"underlying_type": "COIN"},
+                "OLDUSDT": {"underlying_type": None}}
+
+
+def test_spot_classifier_has_one_column():
+    clf = AssetClassifier("usdt_spot", SPOT_EXGINFO)
+    times = pd.to_datetime(["2026-06-11 17:00", "2026-06-10 23:59", "2026-11-18 00:00", "2026-11-18 00:00", "2026-11-18 00:00"])
+    out = clf.stamp(pa.table({"open_time": times, "symbol": ["AAPLBUSDT", "AAPLBUSDT", "BTCUSDT", "OLDUSDT", "XUSDT"]}))
+    assert out.column_names == ["open_time", "symbol", "underlying_type"]
+    # a name that traded before bStocks existed was something else then
+    assert out["underlying_type"].to_pylist() == ["BSTOCK", "COIN", "COIN", "COIN", "COIN"]
+    assert [seg[0] for seg in clf.all_segments()] == ["AAPLBUSDT"]
+
+
+def test_spot_upgrade_backfill_and_live_write():
+    client = LocalClient()
+    old_cols = ", ".join(DuckportClient.KLINE_COL_DEFS)
+    client.con.execute(f"CREATE TABLE data.usdt_spot_1m ({old_cols})")
+    old = pd.concat([candles("AAPLBUSDT", "2026-06-11 17:00", "2026-11-17 00:00"),      # noqa: F841
+                     candles("BTCUSDT", "2026-11-17 00:00")])
+    client.con.execute("INSERT INTO data.usdt_spot_1m SELECT * FROM old")
+    init(client)
+    assert columns(client, "usdt_spot_1m") == KLINE + ["underlying_type"]
+    assert client.rows("SELECT DISTINCT underlying_type FROM data.usdt_spot_1m") == [("COIN",)]
+
+    client.set_asset_classifier("usdt_spot", AssetClassifier("usdt_spot", SPOT_EXGINFO))
+    assert client.backfill_asset_columns("usdt_spot", "1m") == 2
+    assert all(" SET underlying_type = v.underlying_type FROM " in tx[0] for tx in updates(client))
+    live = pd.concat([candles("AAPLBUSDT", "2026-11-18 00:00"), candles("BTCUSDT", "2026-11-18 00:00")])
+    client.write_kline(live, "usdt_spot", "1m", datetime(2026, 11, 18, 0, 1))
+    assert client.rows("SELECT symbol, underlying_type, count(*) FROM data.usdt_spot_1m GROUP BY 1, 2 ORDER BY 1") == [
+        ("AAPLBUSDT", "BSTOCK", 3), ("BTCUSDT", "COIN", 2)]
+    assert client.backfill_asset_columns("usdt_spot", "1m") is None
 
 
 def test_exchange_info_parser_keeps_onboard_date():
@@ -192,11 +300,11 @@ def columns(client, table):
                                       f"WHERE table_schema = 'data' AND table_name = '{table}' ORDER BY ordinal_position")]
 
 
-def test_new_tables_perp_has_the_columns_spot_does_not():
+def test_new_tables_have_their_asset_columns():
     client = LocalClient()
     init(client)
     assert columns(client, "usdt_perp_1m") == KLINE + ["contract_type", "underlying_type"]
-    assert columns(client, "usdt_spot_1m") == KLINE
+    assert columns(client, "usdt_spot_1m") == KLINE + ["underlying_type"]
 
 
 def test_upgrade_of_an_existing_table_then_backfill_and_live_write():
@@ -326,7 +434,7 @@ def test_columns_are_added_one_at_a_time_with_a_checkpoint():
     assert columns(client, "others_perp_1m")[-2:] == ["contract_type", "underlying_type"]
 
 
-def test_bulk_write_stamps_and_spot_is_untouched():
+def test_bulk_write_stamps():
     client = LocalClient()
     init(client)
     client.set_asset_classifier("usdt_perp", AssetClassifier("usdt_perp", EXGINFO))
@@ -335,8 +443,9 @@ def test_bulk_write_stamps_and_spot_is_untouched():
     client.bulk_write_kline(hist, "usdt_perp", "1m", "", sync_duck_time=False)      # idempotent
     assert client.rows("SELECT contract_type FROM data.usdt_perp_1m ORDER BY open_time") == [
         ("PERPETUAL",), ("TRADIFI_PERPETUAL",)]
+    client.set_asset_classifier("usdt_spot", AssetClassifier("usdt_spot", SPOT_EXGINFO))
     client.write_kline(candles("BTCUSDT", "2026-11-18"), "usdt_spot", "1m", datetime(2026, 11, 18, 0, 1))
-    assert client.rows("SELECT count(*) FROM data.usdt_spot_1m") == [(1,)]
+    assert client.rows("SELECT underlying_type FROM data.usdt_spot_1m") == [("COIN",)]
 
 
 def test_perp_write_without_a_classifier_is_refused():

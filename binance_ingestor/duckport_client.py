@@ -30,8 +30,7 @@ import pyarrow.compute as pc
 import pyarrow.flight as flight
 
 from binance_ingestor.asset_class import (
-    ASSET_COL_DEFS, CONTRACT_TYPE_COL, DEFAULT_CLASS, UNDERLYING_TYPE_COL,
-    AssetClassifier, has_asset_columns,
+    AssetClassifier, asset_col_defaults, asset_col_defs, asset_columns, has_asset_columns,
 )
 from binance_ingestor.utils.log_kit import logger
 
@@ -173,8 +172,8 @@ class DuckportClient:
 
     @classmethod
     def kline_col_defs(cls, market: str) -> List[str]:
-        """Column definitions of ``market``'s kline table; perpetuals also carry the asset class."""
-        return cls.KLINE_COL_DEFS + (ASSET_COL_DEFS if has_asset_columns(market) else [])
+        """Column definitions of ``market``'s kline table, the asset columns last."""
+        return cls.KLINE_COL_DEFS + asset_col_defs(market)
 
     def set_asset_classifier(self, market: str, classifier: AssetClassifier) -> None:
         """Give the write path what it needs to fill ``market``'s asset columns."""
@@ -187,7 +186,7 @@ class DuckportClient:
             return data
         classifier = getattr(self, "_asset_classifiers", {}).get(market)
         if classifier is None:
-            raise RuntimeError(f"{market}: no asset classifier set, cannot fill contract_type / underlying_type")
+            raise RuntimeError(f"{market}: no asset classifier set, cannot fill {' / '.join(asset_columns(market))}")
         return classifier.stamp(data)
 
     @staticmethod
@@ -373,8 +372,7 @@ class DuckportClient:
                 continue
             target = f"{market}_{interval}"
             kline_cols = ", ".join(self.kline_col_defs(market))
-            if has_asset_columns(market):
-                self._add_asset_columns(target)
+            self._add_asset_columns(target, market)
             stmts += [
                 f"CREATE TABLE IF NOT EXISTS {s}.{target} ({kline_cols})",
                 # recreated, so a staging table from an older version gets the new columns
@@ -422,9 +420,7 @@ class DuckportClient:
                 dedup_key=["open_time", "symbol"], time_column="open_time",
                 period_seconds=self._interval_seconds(interval),
                 string_checks={"symbol": {"max_len": 40}},
-                column_defaults=({CONTRACT_TYPE_COL: f"'{DEFAULT_CLASS[0]}'",
-                                  UNDERLYING_TYPE_COL: f"'{DEFAULT_CLASS[1]}'"}
-                                 if has_asset_columns(market) else None),
+                column_defaults={col: f"'{value}'" for col, value in asset_col_defaults(market).items()} or None,
             )
             for market in markets if market in data_sources
         ]
@@ -438,14 +434,18 @@ class DuckportClient:
         ))
         self.register_table_specs(specs)
 
-    def _add_asset_columns(self, target: str) -> None:
-        """Add the asset columns to a kline table older than 0.7.0. Existing rows take the
-        default (crypto); backfill_asset_columns then corrects the ones that are something else.
+    def _add_asset_columns(self, target: str, market: str) -> None:
+        """Add the asset columns to a kline table that is older than them (perpetuals: 0.7.0,
+        spot: 0.8.0). Existing rows take the default (crypto); backfill_asset_columns then
+        corrects the ones that are something else.
 
         One column at a time with a checkpoint after each: DuckDB holds a new column
         uncompressed (about 10 bytes per row, in memory and then in the temp directory)
         until it is checkpointed. Both columns in one transaction need twice that.
         """
+        col_defs = asset_col_defs(market)
+        if not col_defs:
+            return
         found = self._query(
             "SELECT string_agg(column_name, ',') AS cols FROM information_schema.columns "
             f"WHERE table_schema = '{self.schema}' AND table_name = '{target}'"
@@ -453,7 +453,7 @@ class DuckportClient:
         existing = set((found[0]["cols"] or "").split(",")) if found else set()
         if "open_time" not in existing:
             return      # no table yet: init_schema creates it with the columns
-        for col in ASSET_COL_DEFS:
+        for col in col_defs:
             if col.split()[0] not in existing:
                 logger.info(f"adding column to {self.schema}.{target}: {col}")
                 self.execute(f"ALTER TABLE {self.schema}.{target} ADD COLUMN IF NOT EXISTS {col}")
@@ -661,7 +661,7 @@ class DuckportClient:
                 hi = lo + ASSET_BACKFILL_WINDOW
                 values = ", ".join(
                     f"({self._sql_str(symbol)}, {ts(max(seg_lo, lo))}, {ts(min(seg_hi, hi))}, "
-                    f"{self._sql_str(contract_type)}, "
+                    f"{self._sql_str(contract_type) if contract_type else 'CAST(NULL AS VARCHAR)'}, "
                     f"{self._sql_str(underlying) if underlying else 'CAST(NULL AS VARCHAR)'})"
                     for symbol, seg_lo, seg_hi, contract_type, underlying in segments
                     if seg_lo < hi and seg_hi > lo
@@ -669,8 +669,8 @@ class DuckportClient:
                 if values:
                     # constant bounds: zonemaps limit the scan to this window
                     resp = self.execute_transaction([
-                        f"UPDATE {s}.{table} AS t SET {CONTRACT_TYPE_COL} = v.contract_type, "
-                        f"{UNDERLYING_TYPE_COL} = v.underlying_type "
+                        f"UPDATE {s}.{table} AS t SET "
+                        f"{', '.join(f'{col} = v.{col}' for col in asset_columns(market))} "
                         f"FROM (VALUES {values}) v(symbol, lo, hi, contract_type, underlying_type) "
                         f"WHERE t.open_time >= {ts(lo)} AND t.open_time < {ts(hi)} "
                         f"AND t.symbol = v.symbol AND t.open_time >= v.lo AND t.open_time < v.hi",
