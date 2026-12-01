@@ -145,12 +145,17 @@ class ReconnectingWebsocket:
                         res = await asyncio.wait_for(self.ws.recv(), timeout=self.TIMEOUT)
                         res = self._handle_message(res)
                         if res:
-                            if self._queue.qsize() < self.MAX_QUEUE_SIZE:
-                                await self._queue.put(res)
-                            else:
-                                self._log.debug(f"Queue overflow {self.MAX_QUEUE_SIZE}. Message not filled")
-                                await self._queue.put({'e': 'error', 'm': 'Queue overflow. Message not filled'})
-                                raise BinanceWebsocketUnableToConnect
+                            if self._queue.qsize() >= self.MAX_QUEUE_SIZE:
+                                # The consumer is far behind. Messages already queued are kept,
+                                # this socket is closed and the consumer gets the
+                                # forced_reconnect sentinel after them, so the listener dials a
+                                # new connection as soon as it has caught up instead of waiting
+                                # TIMEOUT on a socket nobody reads.
+                                self._log.warning(f"Queue overflow {self.MAX_QUEUE_SIZE}, reconnecting "
+                                                  f"{self._path[:80]}")
+                                await self.force_disconnect()
+                                break
+                            self._queue.put_nowait(res)
                 except asyncio.TimeoutError:
                     self._log.debug(f"no message in {self.TIMEOUT} seconds")
                 except asyncio.CancelledError as e:
