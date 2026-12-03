@@ -2,7 +2,7 @@
 
 适用场景：duckport 库里的 K 线表存在"整天缺失"的空洞（币安月归档缺天导致），而完整跑一次 `duckport loadhist <实例>` 代价太高。本文的做法只执行 binance-ingestor 0.4.0 新增的补漏步骤和补漏导入，跳过全量下载与转换，实时采集全程不停。
 
-pro.studio 已于 2026-11-02 按此流程执行，耗时 3.2 分钟。背景与审计结果见 http://192.168.9.20:8088/duckport/binance-ingestor-loadhist-gap-audit-2026-10-30.html ，代码改动见 https://github.com/sjmc-quant/duckport-binance-ingestor/pull/2 。
+主服务器已于 2026-11-02 按此流程执行，耗时 3.2 分钟。代码改动见 https://github.com/sjmc-quant/duckport-binance-ingestor/pull/2 。
 
 ## 1. 原理
 
@@ -22,7 +22,7 @@ pro.studio 已于 2026-11-02 按此流程执行，耗时 3.2 分钟。背景与�
 
 ## 2. 前提
 
-| 项 | 要求 | pro.studio 实际值 |
+| 项 | 要求 | 主服务器实际值 |
 |---|---|---|
 | 本地已有的 hist / pqt 目录 | 上一次 loadhist 留下的月包和 Parquet 必须还在，补漏靠它们定位空洞和重建月份 | `/data/duckport/hist`、`/data/duckport/pqt` |
 | 实例 config.env 中的 `RESOURCE_PATH` / `PARQUET_DIR` | 必须指向上面的目录。缺省值是 `~/.duckport/data`，若那里不存在，任何 loadhist 都会从 START_DATE 重下全量 | 2026-11-02 已补入 `/opt/duckport/ingestors/bn1m/config.env` |
@@ -115,7 +115,7 @@ if __name__ == "__main__":
 
 ## 4. 执行步骤
 
-以 pro.studio 的 bn1m 为例，全部以 root 执行。
+以主服务器的 bn1m 为例，全部以 root 执行。
 
 **4.1 确认路径配置**
 
@@ -230,7 +230,7 @@ duckport status
 
 ## 6. 补回来的数据长什么样
 
-- 币安日包里有真实成交的天：正常 K 线。pro.studio 这次绝大多数属于此类，包括原先被误判为停牌的 BNXUSDT 合约 2023-02-01 至 21。
+- 币安日包里有真实成交的天：正常 K 线。主服务器这次绝大多数属于此类，包括原先被误判为停牌的 BNXUSDT 合约 2023-02-01 至 21。
 - 结算 / 停牌期的天：币安日包提供的是成交量为 0、价格不变的占位 K 线（如 TLMUSDT 2023-03、ICPUSDT 2022-09-01 至 21）。loadhist 的 `clean_markets` 只修剪一个 symbol 两头的零成交量 K 线和从未交易过的 symbol，夹在两段真实交易之间的零成交量区间按设计保留；实时采集在停牌期也写同样的 K 线。若不想要，按 symbol 加时间范围加 `volume = 0` 单独 DELETE。
 - S3 索引里没有日包的天记为 `nodata`，不会再查。若币安日后补发，从 `gap_fill.json` 删掉对应条目再跑一次。
 
