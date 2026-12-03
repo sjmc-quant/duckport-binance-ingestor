@@ -27,12 +27,8 @@ MARKET = "usdt_perp"
 
 def ws_req(symbol, run_time=RT, close=1.0):
     """A closed-candle queue item as CandleListener.handle_candle_data builds it."""
-    df = pd.DataFrame({
-        "open_time": [run_time - INTERVAL], "open": [1.0], "high": [1.0], "low": [1.0], "close": [close],
-        "volume": [10.0], "quote_volume": [10.0], "trade_num": [3],
-        "taker_buy_base_asset_volume": [5.0], "taker_buy_quote_asset_volume": [5.0],
-    }, index=[run_time])
-    return {"type": "candle_data", "data": df, "closed": True, "run_time": run_time, "symbol": symbol,
+    candle = (run_time - INTERVAL, 1.0, 1.0, 1.0, close, 10.0, 10.0, 3, 5.0, 5.0)  # CANDLE_FIELDS order
+    return {"type": "candle_data", "data": candle, "closed": True, "run_time": run_time, "symbol": symbol,
             "time_interval": "5m", "trade_type": MARKET, "recv_time": run_time}
 
 

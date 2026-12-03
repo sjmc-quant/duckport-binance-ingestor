@@ -15,13 +15,25 @@ from binance_ingestor.utils.log_kit import logger, divider
 from binance_ingestor.utils.time import now_time, async_sleep_until_run_time, next_run_time
 
 
-def convert_to_dataframe(x, interval_delta):
-    columns = [
-        'open_time', 'open', 'high', 'low', 'close', 'volume', 'quote_volume', 'trade_num',
-        'taker_buy_base_asset_volume', 'taker_buy_quote_asset_volume'
-    ]
-    candle_data = [
-        pd.to_datetime(int(x['t']), unit='ms', utc=True),
+# Fields of a parsed closed candle, in the order parse_candle returns them.
+CANDLE_FIELDS = (
+    'open_time', 'open', 'high', 'low', 'close', 'volume', 'quote_volume', 'trade_num',
+    'taker_buy_base_asset_volume', 'taker_buy_quote_asset_volume',
+)
+# Columns of the frame written for a bar.
+KLINE_COLUMNS = ('open_time', 'symbol') + CANDLE_FIELDS[1:] + ('avg_price',)
+_VOLUME = CANDLE_FIELDS.index('volume')
+_QUOTE_VOLUME = CANDLE_FIELDS.index('quote_volume')
+
+
+def parse_candle(x) -> tuple:
+    """The ``k`` object of a kline push as a plain tuple in ``CANDLE_FIELDS`` order.
+
+    A tuple, not a one-row DataFrame: building a frame costs about a millisecond, and a
+    close brings one candle per symbol, all handled on the event loop.
+    """
+    return (
+        pd.Timestamp(int(x['t']), unit='ms', tz='UTC'),
         float(x['o']),
         float(x['h']),
         float(x['l']),
@@ -30,9 +42,21 @@ def convert_to_dataframe(x, interval_delta):
         float(x['q']),
         int(x['n']),
         float(x['V']),
-        float(x['Q'])
-    ]
-    return pd.DataFrame(data=[candle_data], columns=columns, index=[candle_data[0] + interval_delta])
+        float(x['Q']),
+    )
+
+
+def candles_to_frame(batch: Dict[str, Any]) -> pd.DataFrame:
+    """One frame, in ``KLINE_COLUMNS``, for a bar's queue items (symbol -> item), built
+    in a single step. ``avg_price`` is NaN for a candle without volume: stored as NULL,
+    like REST and loadhist."""
+    rows = []
+    for item in batch.values():
+        candle = item['data']
+        volume = candle[_VOLUME]
+        avg_price = candle[_QUOTE_VOLUME] / volume if volume > 0 else float('nan')
+        rows.append((candle[0], item['symbol']) + tuple(candle[1:]) + (avg_price,))
+    return pd.DataFrame(rows, columns=list(KLINE_COLUMNS))
 
 
 class CandleListener:
@@ -88,13 +112,13 @@ class CandleListener:
         if not is_closed:
             return
 
-        df_candle = convert_to_dataframe(candle, self.interval_delta)
+        parsed = parse_candle(candle)
 
         self.que.put_nowait({
             'type': 'candle_data',
-            'data': df_candle,
+            'data': parsed,
             'closed': is_closed,
-            'run_time': df_candle.index[0],
+            'run_time': parsed[0] + self.interval_delta,
             'symbol': data['s'],
             'time_interval': self.time_interval,
             'trade_type': self.trade_type,

@@ -3,6 +3,7 @@ writes that two instances of the plugin share.
 
 Run with ``PYTHONPATH=. pytest tests``.
 """
+import asyncio
 import math
 import os
 import subprocess
@@ -14,6 +15,7 @@ import pytest
 
 from binance_ingestor.bus import TRADE_TYPE_MAP
 from binance_ingestor.component.candle_fetcher import BinanceFetcher
+from binance_ingestor.component.candle_listener import CANDLE_FIELDS, KLINE_COLUMNS, CandleListener, candles_to_frame
 from binance_ingestor.data_jobs import WebsocketsDataJobs
 from binance_ingestor.duckport_client import DuckportClient
 from binance_ingestor.hist.data_lister import get_download_prefix
@@ -223,22 +225,44 @@ def test_init_schema_creates_only_the_enabled_markets():
 
 # ── zero-volume candles ───────────────────────────────────────────────
 
+def ws_item(symbol, volume, quote_volume):
+    candle = (pd.Timestamp("2026-11-05 01:39:00", tz="UTC"), 1.0, 1.0, 1.0, 1.0, volume, quote_volume, 2, 1.0, 2.5)
+    return {"data": candle, "symbol": symbol}
+
+
 def test_websocket_zero_volume_candle_has_null_avg_price():
     """REST and loadhist store NULL for a candle without trades; the websocket path wrote 0."""
-    candle = pd.DataFrame({"open_time": [pd.Timestamp("2026-11-05 01:39:00", tz="UTC")], "open": [1.0],
-                           "high": [1.0], "low": [1.0], "close": [1.0], "volume": [0.0], "quote_volume": [0.0],
-                           "trade_num": [0], "taker_buy_base_asset_volume": [0.0],
-                           "taker_buy_quote_asset_volume": [0.0]})
-    df = WebsocketsDataJobs._convert_market_data({"data": candle, "symbol": "BTCU"}, "others_perp")
+    df = candles_to_frame({"BTCU": ws_item("BTCU", 0.0, 0.0)})
     assert math.isnan(df["avg_price"].iloc[0])
     table = pa.Table.from_pandas(df, preserve_index=False)
     assert table["avg_price"].null_count == 1
 
 
 def test_websocket_traded_candle_keeps_its_avg_price():
-    candle = pd.DataFrame({"open_time": [pd.Timestamp("2026-11-05 01:39:00", tz="UTC")], "open": [1.0],
-                           "high": [1.0], "low": [1.0], "close": [1.0], "volume": [4.0], "quote_volume": [10.0],
-                           "trade_num": [2], "taker_buy_base_asset_volume": [1.0],
-                           "taker_buy_quote_asset_volume": [2.5]})
-    df = WebsocketsDataJobs._convert_market_data({"data": candle, "symbol": "BTCUSDC"}, "others_perp")
+    df = candles_to_frame({"BTCUSDC": ws_item("BTCUSDC", 4.0, 10.0)})
     assert df["avg_price"].iloc[0] == 2.5
+
+
+def test_listener_queues_a_parsed_tuple_and_the_batch_becomes_one_frame():
+    """One closed push -> one plain tuple on the queue; a bar's items -> a single frame.
+    (A one-row DataFrame per symbol cost seconds per close on a slow host.)"""
+    que = asyncio.Queue()
+    listener = CandleListener("usdt_perp", ["BTCUSDT", "ETHUSDT"], "5m", que)
+    for symbol, close in (("BTCUSDT", "97000.5"), ("ETHUSDT", "3600.25")):
+        listener.handle_candle_data({"data": {"e": "kline", "s": symbol, "k": {
+            "t": 1764736200000, "o": "1", "h": "2", "l": "0.5", "c": close, "v": "4", "q": "10", "n": 7,
+            "V": "1", "Q": "2.5", "x": True}}})
+    listener.handle_candle_data({"data": {"e": "kline", "s": "BTCUSDT", "k": {"t": 1764736500000, "x": False}}})
+    items = [que.get_nowait() for _ in range(que.qsize())]
+    assert len(items) == 2
+    open_time = pd.Timestamp(1764736200000, unit="ms", tz="UTC")
+    assert isinstance(items[0]["data"], tuple) and len(items[0]["data"]) == len(CANDLE_FIELDS)
+    assert items[0]["run_time"] == open_time + pd.Timedelta(minutes=5)
+
+    df = candles_to_frame({item["symbol"]: item for item in items})
+    assert list(df.columns) == list(KLINE_COLUMNS)
+    assert list(df["symbol"]) == ["BTCUSDT", "ETHUSDT"]
+    assert (df["open_time"] == open_time).all()
+    assert list(df["close"]) == [97000.5, 3600.25]
+    assert list(df["trade_num"]) == [7, 7] and df["trade_num"].dtype == "int64"
+    assert list(df["avg_price"]) == [2.5, 2.5]
