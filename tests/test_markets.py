@@ -4,6 +4,7 @@ writes that two instances of the plugin share.
 Run with ``PYTHONPATH=. pytest tests``.
 """
 import asyncio
+import inspect
 import math
 import os
 import subprocess
@@ -16,7 +17,9 @@ import pytest
 from binance_ingestor.bus import TRADE_TYPE_MAP
 from binance_ingestor.component.candle_fetcher import BinanceFetcher
 from binance_ingestor.component.candle_listener import CANDLE_FIELDS, KLINE_COLUMNS, CandleListener, candles_to_frame
-from binance_ingestor.data_jobs import WebsocketsDataJobs
+from binance_ingestor.api.binance_market_restful import BinanceMarketSpotApi
+from binance_ingestor.api.exceptions import BinanceAPIException
+from binance_ingestor.data_jobs import DataJobs, WebsocketsDataJobs
 from binance_ingestor.duckport_client import DuckportClient
 from binance_ingestor.hist.data_lister import get_download_prefix
 from binance_ingestor.markets import (
@@ -266,3 +269,51 @@ def test_listener_queues_a_parsed_tuple_and_the_batch_becomes_one_frame():
     assert list(df["close"]) == [97000.5, 3600.25]
     assert list(df["trade_num"]) == [7, 7] and df["trade_num"].dtype == "int64"
     assert list(df["avg_price"]) == [2.5, 2.5]
+
+
+# ── spot exchangeInfo: trading symbols only on the per-bar path ───────────────
+
+class FakeSpotApi(BinanceMarketSpotApi):
+    def __init__(self, refuse_status=None):
+        self.calls, self.refuse_status = [], refuse_status
+
+    async def _aio_get(self, url, params):
+        self.calls.append(params)
+        if params and self.refuse_status:
+            response = type("R", (), {"text": ""})()
+            raise BinanceAPIException(response, self.refuse_status, '{"code": -1104, "msg": "not all sent parameters were read"}')
+        return {"symbols": []}
+
+
+def test_spot_exchange_info_can_ask_for_trading_symbols_only():
+    api = FakeSpotApi()
+    asyncio.run(api.aioreq_exchange_info(trading_only=True))
+    asyncio.run(api.aioreq_exchange_info())
+    assert api.calls == [{"symbolStatus": "TRADING"}, None]
+
+
+def test_spot_exchange_info_falls_back_when_the_parameter_is_refused():
+    api = FakeSpotApi(refuse_status=400)
+    assert asyncio.run(api.aioreq_exchange_info(trading_only=True)) == {"symbols": []}
+    assert api.calls == [{"symbolStatus": "TRADING"}, None]
+
+    limited = FakeSpotApi(refuse_status=429)      # not a refusal of the parameter: no second request
+    with pytest.raises(BinanceAPIException):
+        asyncio.run(limited.aioreq_exchange_info(trading_only=True))
+    assert limited.calls == [{"symbolStatus": "TRADING"}]
+
+
+def test_only_the_per_bar_save_asks_for_trading_symbols_only():
+    asked = []
+
+    class Fetcher:
+        async def get_exchange_info(self, trading_only=False):
+            asked.append(trading_only)
+            return {}
+
+    jobs = WebsocketsDataJobs.__new__(WebsocketsDataJobs)
+    jobs._client = type("C", (), {"save_exginfo": lambda self, df, market: None})()
+    jobs._asset_classifiers, jobs._settling, jobs.exginfo = {}, {}, {}
+    asyncio.run(jobs.save_exginfo(Fetcher(), "usdt_spot"))
+    assert asked == [True]
+    assert "trading_only" not in inspect.getsource(DataJobs.init_history_data)   # startup classifier: complete answer

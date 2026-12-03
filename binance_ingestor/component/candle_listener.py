@@ -359,7 +359,7 @@ class MarketListener:
             next_time = next_run_time(KLINE_INTERVAL)
             divider(f"[{self.market} Listener] next fetch runtime: {next_time:%Y-%m-%d %H:%M:%S}", display_time=False)
             await async_sleep_until_run_time(next_time)
-            # Not at the close itself: reading exchangeInfo (18 MB on spot) and saving it
+            # Not at the close itself: reading exchangeInfo (megabytes of JSON) and saving it
             # holds the event loop for seconds, and that is when the bar's candles arrive
             # and are written. The subscription is updated at the same time as before.
             await asyncio.sleep(self.EXGINFO_DELAY_SEC)
