@@ -49,6 +49,7 @@ class ReconnectingWebsocket:
         self.ws: Optional[ws.WebSocketClientProtocol] = None
         self.ws_state = WSListenerState.INITIALISING
         self._queue = asyncio.Queue()
+        self._reconnect_queued = False
         self._handle_read_loop = None
         self._proxy = proxy
 
@@ -95,10 +96,15 @@ class ReconnectingWebsocket:
         except Exception as e:
             self._log.error(f"Failed to connect to {ws_url}: {e}")
             await self._reconnect()
+            # the read loop owns the retries; without it nothing would ever wake recv()
+            self._start_read_loop()
             return
         self.ws_state = WSListenerState.STREAMING
         self._reconnects = 0
         await self._after_connect()
+        self._start_read_loop()
+
+    def _start_read_loop(self):
         if not self._handle_read_loop:
             self._handle_read_loop = self._loop.call_soon_threadsafe(asyncio.create_task, self._read_loop())
 
@@ -157,7 +163,11 @@ class ReconnectingWebsocket:
                                 break
                             self._queue.put_nowait(res)
                 except asyncio.TimeoutError:
-                    self._log.debug(f"no message in {self.TIMEOUT} seconds")
+                    # Liveness is judged here, on what the socket delivers before any
+                    # filtering: a kline stream pushes forming candles all the time.
+                    self._log.error(f"no message in {self.TIMEOUT} seconds, reconnecting {self._path[:80]}")
+                    await self.force_disconnect()
+                    break
                 except asyncio.CancelledError as e:
                     self._log.debug(f"cancelled error {e}")
                     break
@@ -176,6 +186,8 @@ class ReconnectingWebsocket:
         finally:
             self._handle_read_loop = None
             self._reconnects = 0
+            # recv() has no timeout: whatever ended this loop, the consumer must hear of it
+            self._queue_forced_reconnect()
 
     async def _run_reconnect(self):
         await self.before_reconnect()
@@ -187,18 +199,26 @@ class ReconnectingWebsocket:
             await self.connect()
         else:
             self._log.error(f'Max reconnections {self.MAX_RECONNECTS} reached:')
-            await self._queue.put({'e': 'error', 'm': 'Max reconnect retries reached'})
             raise BinanceWebsocketUnableToConnect
 
     async def recv(self):
-        return await asyncio.wait_for(self._queue.get(), timeout=self.TIMEOUT)
+        """Next queued message. Waits as long as it takes: a subclass may queue far fewer
+        messages than the socket delivers (one closed candle per symbol and bar), so a
+        quiet queue says nothing about the connection. The read loop watches the socket
+        and queues ``forced_reconnect`` whenever it stops."""
+        return await self._queue.get()
+
+    def _queue_forced_reconnect(self):
+        if not self._reconnect_queued:
+            self._reconnect_queued = True
+            self._queue.put_nowait({'e': 'forced_reconnect'})
 
     async def force_disconnect(self):
         """Close the socket and unblock ``recv`` so the listener can dial a new one.
 
-        ``reconnect()`` on the listener is only noticed between receives. A dead
-        connection can sit in ``recv`` for ``TIMEOUT`` seconds, so the timeout path
-        closes the socket and pushes a sentinel onto the queue.
+        ``reconnect()`` on the listener is only noticed between receives, and ``recv``
+        waits without a timeout, so this closes the socket and queues the
+        ``forced_reconnect`` sentinel behind the messages already waiting.
         """
         self.ws_state = WSListenerState.EXITING
         if self.ws is not None:
@@ -206,16 +226,7 @@ class ReconnectingWebsocket:
                 await self.ws.close(code=1011)
             except Exception:
                 pass
-        sentinel = {'e': 'forced_reconnect'}
-        if self._queue.full():
-            try:
-                self._queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        try:
-            self._queue.put_nowait(sentinel)
-        except asyncio.QueueFull:
-            pass
+        self._queue_forced_reconnect()
 
     async def _wait_for_reconnect(self):
         while self.ws_state != WSListenerState.STREAMING and self.ws_state != WSListenerState.EXITING:

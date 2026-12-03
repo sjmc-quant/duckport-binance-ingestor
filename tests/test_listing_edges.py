@@ -252,7 +252,7 @@ def test_delivery_time_is_parsed_from_exchange_info():
 class FakeListener:
     def add_symbols(self, *symbols): pass
     def remove_symbols(self, *symbols): pass
-    def reconnect(self): pass
+    async def force_reconnect(self): pass
 
 
 def test_listener_reports_edges_every_round_and_survives_a_failing_callback():
