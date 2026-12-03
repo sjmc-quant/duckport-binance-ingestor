@@ -18,6 +18,7 @@ from binance_ingestor.api import (get_coin_futures_multi_candlesticks_socket, ge
                                    get_usdt_futures_multi_candlesticks_socket)
 from binance_ingestor.api.binance_market_ws import ClosedKlineWebsocket, is_open_kline
 from binance_ingestor.api import ws_basics
+from binance_ingestor.component import candle_listener
 from binance_ingestor.api.ws_basics import WSListenerState
 from binance_ingestor.component.candle_listener import CandleListener, MarketListener
 from binance_ingestor.config import FETCH_CONCURRENCY
@@ -300,3 +301,41 @@ def test_symbol_change_cuts_the_group_socket_at_once():
     group = listener.listeners[hash("NEWUSDT") % FETCH_CONCURRENCY]
     assert group.forced == 1 and group.flagged == 0
     assert sum(g.forced for g in listener.listeners.values()) == 1
+
+
+def test_exchange_info_is_read_after_the_close_not_at_it(monkeypatch):
+    """Reading and saving exchangeInfo blocks the loop for seconds; at the close that
+    delayed the bar's own candles. It now waits EXGINFO_DELAY_SEC first."""
+    events = []
+
+    class Stop(Exception):
+        pass
+
+    async def until_close(run_time):
+        events.append("close")
+
+    async def fake_sleep(seconds):
+        events.append(("sleep", seconds))
+
+    listener = MarketListener("usdt_perp")
+
+    async def get_exginfo():
+        events.append("get_exginfo")
+        return ["AAAUSDT"]
+
+    async def update_exginfo(symbols):
+        events.append(("update_exginfo", symbols))
+        raise Stop
+
+    monkeypatch.setattr(candle_listener, "async_sleep_until_run_time", until_close)
+    monkeypatch.setattr(candle_listener.asyncio, "sleep", fake_sleep)
+    listener.get_exginfo = get_exginfo
+    listener.update_exginfo = update_exginfo
+
+    try:
+        asyncio.run(listener.scheduled_run())
+    except Stop:
+        pass
+    assert events == ["close", ("sleep", MarketListener.EXGINFO_DELAY_SEC), "get_exginfo",
+                      ("update_exginfo", ["AAAUSDT"])]
+    assert MarketListener.EXGINFO_DELAY_SEC >= 10

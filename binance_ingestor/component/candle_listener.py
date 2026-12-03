@@ -150,6 +150,8 @@ class MarketListener:
     # run_times already handled (written from the websocket batch, or remedied over REST);
     # candles arriving for them afterwards are dropped. Keeps only the most recent ones.
     SETTLED_KEEP = 12
+    # seconds after a close before exchangeInfo is read and the subscription updated
+    EXGINFO_DELAY_SEC = 10
 
     def __init__(self, market='usdt_perp', data_callback=None, exginfo_callback=None,
                  remedy_callback=None, full_remedy_callback=None, gap_callback=None,
@@ -357,8 +359,11 @@ class MarketListener:
             next_time = next_run_time(KLINE_INTERVAL)
             divider(f"[{self.market} Listener] next fetch runtime: {next_time:%Y-%m-%d %H:%M:%S}", display_time=False)
             await async_sleep_until_run_time(next_time)
+            # Not at the close itself: reading exchangeInfo (18 MB on spot) and saving it
+            # holds the event loop for seconds, and that is when the bar's candles arrive
+            # and are written. The subscription is updated at the same time as before.
+            await asyncio.sleep(self.EXGINFO_DELAY_SEC)
             symbols_trading = await self.get_exginfo()
-            await asyncio.sleep(10)
             await self.update_exginfo(symbols_trading)
             await asyncio.sleep(1)
 
