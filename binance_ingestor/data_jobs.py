@@ -174,7 +174,9 @@ class DataJobs:
 
     @func_timer
     async def save_exginfo(self, fetcher, market):
-        exginfo = await fetcher.get_exchange_info()
+        # runs every bar and only uses the trading set (and, for contracts, the ones
+        # being settled, which the futures API always returns)
+        exginfo = await fetcher.get_exchange_info(trading_only=True)
         self._update_asset_classifier(market, exginfo)
         symbols_trading = TRADE_TYPE_MAP[market][0](exginfo)
         self._settling[market] = self._settling_symbols(market, exginfo)

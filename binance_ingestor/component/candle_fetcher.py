@@ -116,8 +116,10 @@ class BinanceFetcher:
         server_timestamp = pd.to_datetime(server_timestamp, unit='ms', utc=True)
         return server_timestamp, weight
 
-    async def get_exchange_info(self) -> dict[str, dict]:
-        exg_info = await async_retry_getter(self.market_api.aioreq_exchange_info)
+    async def get_exchange_info(self, trading_only: bool = False) -> dict[str, dict]:
+        """``trading_only``: symbols that are not trading may be missing (they are on
+        spot). Only for callers that look at the trading set."""
+        exg_info = await async_retry_getter(self.market_api.aioreq_exchange_info, trading_only=trading_only)
         results = dict()
         for info in exg_info['symbols']:
             results[info['symbol']] = self.syminfo_parse_func(info)
