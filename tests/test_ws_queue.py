@@ -3,6 +3,10 @@ consumer finds only closed candles waiting. When the queue still reaches
 ``MAX_QUEUE_SIZE`` the socket is closed and the consumer gets ``forced_reconnect``
 after the queued messages, instead of a read loop that stops silently.
 
+The queue is therefore quiet between closes (almost a whole bar), so ``recv`` has no
+timeout. The read loop judges the connection by what the socket delivers and queues
+``forced_reconnect`` whenever it stops.
+
 Run with ``PYTHONPATH=. pytest tests``.
 """
 import asyncio
@@ -13,8 +17,10 @@ from websockets.protocol import State  # also makes ws.protocol resolvable in ws
 from binance_ingestor.api import (get_coin_futures_multi_candlesticks_socket, get_spot_multi_candlesticks_socket,
                                    get_usdt_futures_multi_candlesticks_socket)
 from binance_ingestor.api.binance_market_ws import ClosedKlineWebsocket, is_open_kline
+from binance_ingestor.api import ws_basics
 from binance_ingestor.api.ws_basics import WSListenerState
-from binance_ingestor.component.candle_listener import CandleListener
+from binance_ingestor.component.candle_listener import CandleListener, MarketListener
+from binance_ingestor.config import FETCH_CONCURRENCY
 
 
 def kline_msg(symbol, closed, compact=True):
@@ -59,11 +65,14 @@ def streaming_socket(conn):
     return socket
 
 
-def drain(socket):
+SENTINEL = {"e": "forced_reconnect"}
+
+
+def drain(socket, keep_sentinel=False):
     items = []
     while not socket._queue.empty():
         items.append(socket._queue.get_nowait())
-    return items
+    return items if keep_sentinel else [m for m in items if m != SENTINEL]
 
 
 def test_kline_sockets_drop_forming_candles():
@@ -121,7 +130,7 @@ def test_overflow_keeps_queued_candles_and_forces_reconnect():
 
     asyncio.run(asyncio.wait_for(socket._read_loop(), timeout=2))
 
-    items = drain(socket)
+    items = drain(socket, keep_sentinel=True)
     assert len(items) == 4
     assert all(m["data"]["s"] == "BTCUSDT" for m in items[:3])
     assert items[-1] == {"e": "forced_reconnect"}
@@ -173,3 +182,121 @@ def test_listener_processes_queued_candles_then_redials_on_overflow():
     asyncio.run(run())
     assert len(dials) == 2
     assert market_queue.qsize() == 3
+
+
+def test_recv_waits_past_timeout_on_a_quiet_queue():
+    """0.7.3 regression: with only closed candles queued, a 5m group is silent for
+    almost five minutes, and recv's own timeout redialed every connection each minute."""
+    socket = ClosedKlineWebsocket(url="wss://example.invalid/", path="btcusdt@kline_5m")
+    socket.TIMEOUT = 0.05
+
+    async def run():
+        waiter = asyncio.ensure_future(socket.recv())
+        await asyncio.sleep(0.3)
+        assert not waiter.done()
+        socket._queue.put_nowait({"data": {}})
+        assert await asyncio.wait_for(waiter, timeout=1) == {"data": {}}
+
+    asyncio.run(run())
+
+
+def test_forming_candles_keep_the_connection_alive():
+    class Forming(FakeConnection):
+        async def recv(self):
+            await asyncio.sleep(0.01)
+            return kline_msg("BTCUSDT", False)
+
+    conn = Forming([])
+    socket = streaming_socket(conn)
+    socket.TIMEOUT = 0.05
+
+    async def run():
+        task = asyncio.ensure_future(socket._read_loop())
+        await asyncio.sleep(0.3)
+        assert not task.done()
+        assert conn.closed_with is None
+        assert socket._queue.empty()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_silent_socket_is_closed_and_consumer_redials():
+    class Silent(FakeConnection):
+        async def recv(self):
+            await asyncio.sleep(3600)
+
+    conn = Silent([])
+    socket = streaming_socket(conn)
+    socket.TIMEOUT = 0.05
+
+    async def run():
+        await asyncio.wait_for(socket._read_loop(), timeout=2)
+        assert await asyncio.wait_for(socket.recv(), timeout=1) == SENTINEL
+
+    asyncio.run(run())
+    assert conn.closed_with == 1011
+
+
+def test_read_loop_always_ends_with_one_sentinel():
+    socket = streaming_socket(FakeConnection([kline_msg("BTCUSDT", True)]))
+
+    asyncio.run(asyncio.wait_for(socket._read_loop(), timeout=2))
+
+    items = drain(socket, keep_sentinel=True)
+    assert items[-1] == SENTINEL
+    assert items.count(SENTINEL) == 1
+
+
+def test_failed_first_connect_retries_then_wakes_the_consumer(monkeypatch):
+    """Without a read loop after a failed first dial nothing would ever wake recv."""
+    dials = []
+
+    class Refused:
+        async def __aenter__(self):
+            dials.append(1)
+            raise OSError("refused")
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(ws_basics.ws, "connect", lambda *a, **k: Refused())
+    monkeypatch.setattr(ClosedKlineWebsocket, "_get_reconnect_wait", lambda self, attempts: 0)
+
+    async def run():
+        socket = ClosedKlineWebsocket(url="wss://example.invalid/", path="btcusdt@kline_1m")
+        socket.MAX_RECONNECTS = 2
+        await socket.connect()
+        assert await asyncio.wait_for(socket.recv(), timeout=2) == SENTINEL
+
+    asyncio.run(run())
+    assert len(dials) == 2  # the first dial and the one retry MAX_RECONNECTS = 2 allows
+
+
+def test_symbol_change_cuts_the_group_socket_at_once():
+    class Group:
+        def __init__(self):
+            self.symbols, self.forced, self.flagged = set(), 0, 0
+
+        def add_symbols(self, *symbols):
+            self.symbols.update(symbols)
+
+        def remove_symbols(self, *symbols):
+            self.symbols.difference_update(symbols)
+
+        def reconnect(self):
+            self.flagged += 1
+
+        async def force_reconnect(self):
+            self.forced += 1
+
+    listener = MarketListener("usdt_perp")
+    listener.symbols = {"AAAUSDT"}
+    listener.listeners = {i: Group() for i in range(FETCH_CONCURRENCY)}
+
+    asyncio.run(listener.update_exginfo(["AAAUSDT", "NEWUSDT"]))
+
+    group = listener.listeners[hash("NEWUSDT") % FETCH_CONCURRENCY]
+    assert group.forced == 1 and group.flagged == 0
+    assert sum(g.forced for g in listener.listeners.values()) == 1

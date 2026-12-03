@@ -67,11 +67,9 @@ class CandleListener:
                         if self.req_reconnect:
                             self.req_reconnect = False
                             break
-                        try:
-                            res = await socket_conn.recv()
-                        except asyncio.TimeoutError:
-                            get_logger().error('Recv candle ws timeout, reconnecting')
-                            break
+                        # no timeout: only closed candles are queued, so minutes can pass
+                        # between messages; a dead socket ends with forced_reconnect
+                        res = await socket_conn.recv()
                         if isinstance(res, dict) and res.get('e') == 'forced_reconnect':
                             self.req_reconnect = False
                             break
@@ -381,7 +379,9 @@ class MarketListener:
         for group_id in changed_groups:
             if group_id in self.listeners:
                 listener: CandleListener = self.listeners[group_id]
-                listener.reconnect()
+                # not reconnect(): that flag is read after the next message, which may be
+                # the next bar's close
+                await listener.force_reconnect()
 
         self.symbols = set(symbols_trading)
 
