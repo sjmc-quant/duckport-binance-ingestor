@@ -27,7 +27,7 @@ from binance_ingestor.config import (
     ENABLE_BATCH_REMEDY,
 )
 from binance_ingestor.component.candle_fetcher import BinanceFetcher, OptimizedKlineFetcher
-from binance_ingestor.component.candle_listener import MarketListener
+from binance_ingestor.component.candle_listener import MarketListener, candles_to_frame
 from binance_ingestor.bus import TRADE_TYPE_MAP
 from binance_ingestor.markets import KLINE_MARKETS
 from binance_ingestor.utils.timer import timer, func_timer
@@ -358,14 +358,9 @@ class WebsocketsDataJobs(DataJobs):
                         await self._fetch_and_insert_binance_data_async(market=_market, current_time=run_time,
                                                                         interval=KLINE_INTERVAL)
                         return
-                    market_df = []
-                    for symbol, kline_data in batch_data.items():
-                        converted_df = self._convert_market_data(kline_data, _market)
-                        market_df.append(converted_df)
-                    market_df = pd.concat(market_df)
-                    if market_df is not None:
-                        self.write_kline(market_df, market, run_time)
-                        logger.debug(f"已写入 {_market} 市场数据{len(market_df)}条: at {now_time()}")
+                    market_df = candles_to_frame(batch_data)
+                    self.write_kline(market_df, market, run_time)
+                    logger.debug(f"已写入 {_market} 市场数据{len(market_df)}条: at {now_time()}")
 
                 listener_kwargs = dict(
                     market=market,
@@ -421,15 +416,12 @@ class WebsocketsDataJobs(DataJobs):
         required = set(partial) | set(missing)
         frames = []
         got = set()
-        for symbol, kline_data in partial.items():
-            converted = self._convert_market_data(kline_data, market)
-            if converted is None or converted.empty:
-                continue
-            closed = converted[converted['open_time'] == bar_open]
-            if closed.empty:
-                continue
-            frames.append(closed)
-            got.add(symbol)
+        if partial:
+            ws_rows = candles_to_frame(partial)
+            ws_rows = ws_rows[ws_rows['open_time'] == bar_open]
+            if not ws_rows.empty:
+                frames.append(ws_rows)
+                got.update(ws_rows['symbol'])
         if missing:
             async with create_aiohttp_session(10) as session:
                 fetcher = OptimizedKlineFetcher(BinanceFetcher(market, session), max_concurrent=FETCH_CONCURRENCY)
@@ -479,30 +471,3 @@ class WebsocketsDataJobs(DataJobs):
                 logger.error(f"WebSocket数据收集失败: {e}")
 
         asyncio.run(run_async())
-
-    @staticmethod
-    def _convert_market_data(kline_data, market):
-        try:
-            df_candle = kline_data['data']
-            symbol = kline_data['symbol']
-
-            converted_data = {
-                'open_time': [df_candle['open_time'].iloc[0]],
-                'symbol': [symbol],
-                'open': [float(df_candle['open'].iloc[0])],
-                'high': [float(df_candle['high'].iloc[0])],
-                'low': [float(df_candle['low'].iloc[0])],
-                'close': [float(df_candle['close'].iloc[0])],
-                'volume': [float(df_candle['volume'].iloc[0])],
-                'quote_volume': [float(df_candle['quote_volume'].iloc[0])],
-                'trade_num': [int(df_candle['trade_num'].iloc[0])],
-                'taker_buy_base_asset_volume': [float(df_candle['taker_buy_base_asset_volume'].iloc[0])],
-                'taker_buy_quote_asset_volume': [float(df_candle['taker_buy_quote_asset_volume'].iloc[0])],
-                'avg_price': [float(df_candle['quote_volume'].iloc[0]) / float(df_candle['volume'].iloc[0]) if float(
-                    df_candle['volume'].iloc[0]) > 0 else float('nan')]  # stored as NULL, like REST and loadhist
-            }
-
-            return pd.DataFrame(converted_data)
-        except Exception as e:
-            logger.error(f"转换市场数据失败: {e}, market: {market}, symbol: {kline_data.get('symbol', 'unknown')}")
-            return None
